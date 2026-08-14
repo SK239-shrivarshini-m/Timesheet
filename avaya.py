@@ -1,0 +1,236 @@
+import base64
+import json
+import logging
+import os
+import tempfile
+import winreg
+
+import boto3
+import fitz  # PyMuPDF
+import pythoncom
+import win32com.client
+from docx2pdf import convert
+
+from constants import CONFIDENCE_INSTRUCTION
+from schema import OUTPUT_SCHEMA
+from prompt_loader import get_prompt
+
+logger = logging.getLogger(__name__)
+
+BEDROCK_REGION = os.environ.get("BEDROCK_REGION", "ap-south-1")
+BEDROCK_MODEL  = os.environ.get("BEDROCK_MODEL", "arn:aws:bedrock:ap-south-1:019398996451:application-inference-profile/03i5rpyxhzwt")
+
+# ── Prompts ───────────────────────────────────────────────────────────────────
+
+def _build_prompt() -> str:
+    return get_prompt("avaya", schema=json.dumps(OUTPUT_SCHEMA, indent=2))
+
+# ── Client → prompt routing ───────────────────────────────────────────────────
+
+def _get_prompt(client_name: str) -> str:
+    return _build_prompt()
+
+# ── Trusted location helpers ──────────────────────────────────────────────────
+
+def _add_trusted_location(reg_path: str, folder: str):
+    try:
+        root = winreg.OpenKey(winreg.HKEY_CURRENT_USER, reg_path, 0, winreg.KEY_ALL_ACCESS)
+        i = 0
+        while True:
+            try:
+                winreg.OpenKey(root, f"Location{i}")
+                i += 1
+            except FileNotFoundError:
+                break
+        sub = winreg.CreateKey(root, f"Location{i}")
+        winreg.SetValueEx(sub, "Path",            0, winreg.REG_SZ,    folder.rstrip("\\") + "\\")
+        winreg.SetValueEx(sub, "AllowSubFolders", 0, winreg.REG_DWORD, 1)
+        winreg.SetValueEx(sub, "Description",     0, winreg.REG_SZ,    "AutoTrusted by script")
+        winreg.CloseKey(sub)
+        winreg.CloseKey(root)
+    except Exception as e:
+        logger.warning("Trusted location not set: %s", e)
+
+
+def _add_trusted_location_excel(folder: str):
+    _add_trusted_location(r"SOFTWARE\Microsoft\Office\16.0\Excel\Security\Trusted Locations", folder)
+
+
+def _add_trusted_location_word(folder: str):
+    _add_trusted_location(r"SOFTWARE\Microsoft\Office\16.0\Word\Security\Trusted Locations", folder)
+
+
+# ── File conversion ───────────────────────────────────────────────────────────
+
+def _xlsx_to_pdf(xlsx_path: str) -> str:
+    abs_path = os.path.abspath(xlsx_path)
+    pdf_path = os.path.splitext(abs_path)[0] + ".pdf"
+    _add_trusted_location_excel(os.path.dirname(abs_path))
+    pythoncom.CoInitialize()
+    try:
+        excel = win32com.client.DispatchEx("Excel.Application")
+        try:
+            excel.Visible = False
+        except Exception:
+            pass
+        try:
+            excel.DisplayAlerts = False
+        except Exception:
+            pass
+        excel.AutomationSecurity = 1
+        try:
+            wb = excel.Workbooks.Open(
+                abs_path, UpdateLinks=0, ReadOnly=True,
+                IgnoreReadOnlyRecommended=True, Notify=False, CorruptLoad=1,
+            )
+            if wb is None:
+                raise RuntimeError(f"Excel could not open: {abs_path}")
+            wb.ExportAsFixedFormat(0, pdf_path)
+            wb.Close(False)
+        finally:
+            excel.Quit()
+    finally:
+        pythoncom.CoUninitialize()
+    logger.info("Excel → PDF: %s", pdf_path)
+    return pdf_path
+
+
+def _docx_to_pdf(docx_path: str) -> str:
+    abs_path = os.path.abspath(docx_path)
+    pdf_path = os.path.splitext(abs_path)[0] + ".pdf"
+    _add_trusted_location_word(os.path.dirname(abs_path))
+    pythoncom.CoInitialize()
+    try:
+        convert(abs_path, pdf_path)
+    finally:
+        pythoncom.CoUninitialize()
+    logger.info("DOCX → PDF: %s", pdf_path)
+    return pdf_path
+
+
+# ── PDF → images ──────────────────────────────────────────────────────────────
+
+def _pdf_to_rendered_images(pdf_path: str) -> list:
+    """Render each page as PNG — used for Excel files."""
+    doc = fitz.open(pdf_path)
+    mat = fitz.Matrix(2.5, 2.5)
+    result = []
+    for i, page in enumerate(doc):
+        pix = page.get_pixmap(matrix=mat, alpha=False)
+        b64 = base64.standard_b64encode(pix.tobytes("png")).decode("utf-8")
+        result.append((b64, "image/png"))
+        logger.info("Rendered page %d: %dx%d px", i + 1, pix.width, pix.height)
+    doc.close()
+    if not result:
+        raise RuntimeError(f"No pages found in PDF: {pdf_path}")
+    return result
+
+
+def _pdf_to_embedded_images(pdf_path: str) -> list:
+    """Extract embedded images — used for Word files."""
+    doc = fitz.open(pdf_path)
+    result = []
+    for i, page in enumerate(doc):
+        for img in page.get_images(full=True):
+            base_img = doc.extract_image(img[0])
+            b64 = base64.standard_b64encode(base_img["image"]).decode("utf-8")
+            result.append((b64, f"image/{base_img['ext']}"))
+    doc.close()
+    return result
+
+
+# ── Bedrock call ──────────────────────────────────────────────────────────────
+
+def _call_bedrock(page_images: list, prompt: str) -> dict:
+    content = []
+    for i, (b64, media_type) in enumerate(page_images):
+        content.append({"type": "image", "source": {"type": "base64", "media_type": media_type, "data": b64}})
+        content.append({"type": "text", "text": f"[Image {i + 1} of {len(page_images)}]"})
+    content.append({"type": "text", "text": prompt + CONFIDENCE_INSTRUCTION})
+
+    logger.info("Sending %d image(s) to Bedrock (%s)", len(page_images), BEDROCK_MODEL)
+    bedrock = boto3.client("bedrock-runtime", region_name=BEDROCK_REGION)
+    response = bedrock.invoke_model(
+        modelId=BEDROCK_MODEL,
+        body=json.dumps({
+            "anthropic_version": "bedrock-2023-05-31",
+            "max_tokens": 4096,
+            "messages": [{"role": "user", "content": content}],
+        }),
+    )
+    raw = json.loads(response["body"].read())["content"][0]["text"]
+    if "```json" in raw:
+        raw = raw.split("```json")[1].split("```")[0].strip()
+    elif "```" in raw:
+        raw = raw.split("```")[1].split("```")[0].strip()
+    return json.loads(raw)
+
+
+# ── Public entry points ───────────────────────────────────────────────────────
+
+def extract_from_path(file_path: str, client_name: str) -> dict:
+    """Extract timesheet from a file path. Used for direct script execution."""
+    ext = os.path.splitext(file_path)[1].lower()
+    if ext not in (".xlsx", ".xls", ".docx"):
+        raise ValueError(f"Unsupported file type '{ext}'")
+
+    prompt = _get_prompt(client_name)
+
+    if ext in (".xlsx", ".xls"):
+        pdf_path    = _xlsx_to_pdf(file_path)
+        page_images = _pdf_to_rendered_images(pdf_path)
+    else:
+        pdf_path    = _docx_to_pdf(file_path)
+        page_images = _pdf_to_embedded_images(pdf_path)
+
+    output = _call_bedrock(page_images, prompt)
+    return output
+
+
+def extract_from_multi_bytes(files: list, client_name: str = "avaya") -> list:
+    """Process each attachment separately and return combined results."""
+    all_results = []
+    for file_bytes, filename in files:
+        result = extract_from_bytes(file_bytes, filename, client_name)
+        if isinstance(result, list):
+            all_results.extend(result)
+        else:
+            all_results.append(result)
+    return all_results
+
+
+def extract_from_bytes(file_bytes: bytes, filename: str, client_name: str) -> dict:
+    """Extract timesheet from raw bytes. Used from Streamlit or other callers."""
+    ext = os.path.splitext(filename)[1].lower()
+    if ext not in (".xlsx", ".xls", ".docx"):
+        raise ValueError(f"Unsupported file type '{ext}'")
+
+    prompt = _get_prompt(client_name)
+
+    with tempfile.NamedTemporaryFile(suffix=ext, delete=False) as tmp:
+        tmp.write(file_bytes)
+        tmp_path = tmp.name
+
+    pdf_path = None
+    try:
+        if ext in (".xlsx", ".xls"):
+            pdf_path    = _xlsx_to_pdf(tmp_path)
+            page_images = _pdf_to_rendered_images(pdf_path)
+        else:
+            pdf_path    = _docx_to_pdf(tmp_path)
+            page_images = _pdf_to_embedded_images(pdf_path)
+
+        output = _call_bedrock(page_images, prompt)
+        return output
+    finally:
+        try:
+            os.unlink(tmp_path)
+        except Exception:
+            pass
+        if pdf_path and os.path.exists(pdf_path):
+            try:
+                os.unlink(pdf_path)
+            except Exception:
+                pass
+
+
